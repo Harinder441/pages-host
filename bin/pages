@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# Pages on one Vercel project: each page at /p/<slug>-<code>/, the list at / behind a master password, public picks at /gallery/.
+set -euo pipefail
+DIR="$(cd "$(dirname "$0")/.." && pwd)"
+usage() {
+  cat >&2 <<'EOF'
+usage: bin/pages setup
+       bin/pages deploy <file.html|dir> [title] [--replace <id>] [--topic <name>] [--public]
+       bin/pages list
+       bin/pages extend <id|url> [days]
+       bin/pages public <id|url> on|off
+       bin/pages remove <id|url>
+EOF
+  exit 1
+}
+[ $# -ge 1 ] || usage
+CMD="$1"; shift
+
+if [ -f "$DIR/pages.env" ]; then set -a; . "$DIR/pages.env"; set +a; fi
+PROJECT="${PAGES_PROJECT:-pages}"
+DAYS="${PAGES_DAYS:-7}"
+MODE="${PAGES_DEPLOY:-vercel}"
+case "$MODE" in vercel|git) ;; *) echo "PAGES_DEPLOY must be vercel or git, not $MODE" >&2; exit 1 ;; esac
+for tool in node jq git curl openssl $([ "$MODE" = vercel ] && echo rsync); do command -v "$tool" >/dev/null || { echo "needs $tool" >&2; exit 1; }; done
+
+VC=(npx --yes vercel@64)
+[ -n "${VERCEL_TOKEN:-}" ] && VC+=(--token "$VERCEL_TOKEN")
+
+has_remote() { git -C "$DIR" remote get-url origin >/dev/null 2>&1; }
+
+sync() {
+  has_remote && git -C "$DIR" pull -q --rebase origin main
+  [ -f "$DIR/pages.json" ] || echo '{"pages":[]}' >"$DIR/pages.json"
+}
+
+link() {
+  [ "$MODE" = vercel ] || return 0
+  [ -d "$DIR/.vercel" ] || (cd "$DIR" && "${VC[@]}" link --yes --project "$PROJECT" >/dev/null 2>&1)
+}
+
+days_from_now() { jq -nr --argjson d "$1" '(now + $d * 86400) | floor | todate'; }
+
+edit() { jq "$@" "$DIR/pages.json" >"$DIR/pages.json.tmp" && mv "$DIR/pages.json.tmp" "$DIR/pages.json"; }
+
+publish() {
+  node "$DIR/lib/site.mjs" render "$DIR"
+  git -C "$DIR" add -A p pages.json index.html gallery middleware.js
+  git -C "$DIR" diff --cached --quiet || git -C "$DIR" commit -qm "pages: $1"
+  has_remote && git -C "$DIR" push -q origin HEAD:main
+  [ "$MODE" = vercel ] || return 0
+  link
+  local log stage; log="$(mktemp)"; stage="$(mktemp -d)"
+  # Deploy a copy without .git: Vercel Hobby refuses a deploy whose commit author is not the account owner.
+  rsync -a --exclude .git --exclude node_modules --exclude '.env*' --exclude pages.env "$DIR"/ "$stage"/
+  if ! (cd "$stage" && "${VC[@]}" deploy --prod --yes >"$log" 2>&1); then
+    echo "vercel deploy failed:" >&2; tail -20 "$log" >&2; rm -rf "$log" "$stage"; exit 1
+  fi
+  local domain
+  domain="$(sed -n 's#.*Aliased: *\(https://[^ ]*\).*#\1#p' "$log" | tail -1)"
+  rm -rf "$log" "$stage"
+  if [ -n "$domain" ] && [ -z "${PAGES_URL:-}" ] && [ "$domain" != "$(jq -r '.domain // empty' "$DIR/pages.json")" ]; then
+    edit --arg d "$domain" '.domain = $d'
+    git -C "$DIR" commit -qm "pages: domain $domain" pages.json
+    has_remote && git -C "$DIR" push -q origin HEAD:main
+  fi
+  return 0
+}
+
+base_url() {
+  local d; d="${PAGES_URL:-$(jq -r '.domain // empty' "$DIR/pages.json")}"
+  printf '%s' "${d:-https://$PROJECT.vercel.app}" | sed 's#/*$##'
+}
+
+wait_for() {
+  for _ in $(seq 1 24); do
+    [ "$(curl -s -o /dev/null -w '%{http_code}' -m 10 "$1")" = "$2" ] && return
+    sleep 5
+  done
+  echo "warning: $1 is not returning $2 yet" >&2
+}
+
+id_of() { local x="${1#*/p/}"; printf '%s' "${x%%/*}"; }
+has_id() { jq -e --arg id "$1" '.pages | any(.id == $id)' "$DIR/pages.json" >/dev/null; }
+need_id() { has_id "$1" || { echo "no page with id $1 (run: bin/pages list)" >&2; exit 1; }; }
+
+case "$CMD" in
+  setup)
+    sync
+    if [ "$MODE" = vercel ]; then
+      link
+      PW="${PAGES_MASTER_PASSWORD:-}"
+      if [ -z "$PW" ]; then
+        if [ -t 0 ]; then read -rsp "Master password for the page list (empty = generate one): " PW; echo >&2; fi
+        if [ -z "$PW" ]; then
+          PW="$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | cut -c1-20)"
+          echo "Generated a master password; it is shown once, store it now: $PW" >&2
+        fi
+      fi
+      (cd "$DIR" && "${VC[@]}" env rm MASTER_PASSWORD production --yes >/dev/null 2>&1 || true)
+      (cd "$DIR" && printf '%s' "$PW" | "${VC[@]}" env add MASTER_PASSWORD production >/dev/null 2>&1)
+      (cd "$DIR" && "${VC[@]}" git disconnect --yes >/dev/null 2>&1) || true
+      rm -f "$DIR/.env.local"
+    fi
+    publish "setup"
+    echo "$(base_url)/"
+    ;;
+  deploy)
+    SRC="${1:?$(usage)}"; shift
+    TITLE=""; REPLACE=""; TOPIC=""; PUBLIC=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --replace) REPLACE="$(id_of "${2:?--replace needs an id}")"; shift 2 ;;
+        --topic) TOPIC="${2:?--topic needs a name}"; shift 2 ;;
+        --public) PUBLIC=1; shift ;;
+        *) TITLE="$1"; shift ;;
+      esac
+    done
+    [ -e "$SRC" ] || { echo "not found: $SRC" >&2; exit 1; }
+    SRC_ABS="$(cd "$(dirname "$SRC")" && pwd)/$(basename "$SRC")"
+    node "$DIR/lib/shim.mjs" check "$SRC_ABS"
+    sync
+    if [ -n "$TOPIC" ] && [ -z "$REPLACE" ]; then
+      REPLACE="$(jq -r --arg t "$TOPIC" '[.pages[] | select(.topic == $t)][0].id // empty' "$DIR/pages.json")"
+      [ -n "$REPLACE" ] || TITLE="${TITLE:-$TOPIC}"
+    fi
+    base="$(basename "$SRC")"; base="${base%.html}"; base="${base%.htm}"
+    [ -n "$REPLACE" ] || TITLE="${TITLE:-$base}"
+    NOW="$(date '+%Y-%m-%d %H:%M')"
+    if [ -n "$REPLACE" ]; then
+      need_id "$REPLACE"
+      ID="$REPLACE"
+    else
+      SLUG="$(printf '%s' "$TITLE" | tr '[:upper:]_ .' '[:lower:]---' | tr -cd 'a-z0-9-' | sed 's/--*/-/g; s/^-//; s/-$//' | cut -c1-40 | sed 's/-$//')"
+      CODE="$(openssl rand -base64 48 | tr -dc 'A-Za-z0-9' | cut -c1-12)"
+      ID="${SLUG:+$SLUG-}$CODE"
+    fi
+    rm -rf "${DIR:?}/p/$ID"; mkdir -p "$DIR/p/$ID"
+    if [ -d "$SRC_ABS" ]; then
+      cp -R "$SRC_ABS"/. "$DIR/p/$ID"/
+      [ -f "$DIR/p/$ID/index.html" ] || echo "warning: $SRC has no index.html; the page URL will 404" >&2
+    else
+      cp "$SRC_ABS" "$DIR/p/$ID/index.html"
+    fi
+    node "$DIR/lib/shim.mjs" inject "$DIR/p/$ID"
+    if [ -n "$REPLACE" ]; then
+      edit --arg id "$ID" --arg t "$TITLE" --arg s "$(basename "$SRC")" --arg now "$NOW" --arg pub "$PUBLIC" \
+        '.pages |= map(if .id == $id then .title = (if $t == "" then .title else $t end) | .source = $s | .updated = $now
+          | (if $pub == "1" then .public = true | .expires_at = null else . end) else . end)'
+    else
+      EXP="$(days_from_now "$DAYS")"
+      edit --arg id "$ID" --arg t "$TITLE" --arg s "$(basename "$SRC")" --arg now "$NOW" --arg exp "$EXP" \
+        --arg topic "$TOPIC" --arg pub "$PUBLIC" \
+        '.pages += [{id: $id, title: $t, source: $s, created: $now, expires_at: (if $pub == "1" then null else $exp end)}
+          + (if $topic == "" then {} else {topic: $topic} end) + (if $pub == "1" then {public: true} else {} end)]'
+    fi
+    publish "$([ -n "$REPLACE" ] && echo replace || echo add) $ID"
+    URL="$(base_url)/p/$ID/"
+    [ "${PAGES_NO_WAIT:-}" = 1 ] || wait_for "$URL" 200
+    echo "$URL"
+    ;;
+  list)
+    sync
+    jq -r --arg base "$(base_url)" '.pages | sort_by(.updated // .created) | reverse | .[] |
+      "\(.updated // .created)  \(if .expires_at then "expires " + (.expires_at | fromdateiso8601 | strflocaltime("%Y-%m-%d %H:%M")) else "no expiry" end)\(if .public then "  public" else "" end)\(if .topic then "  topic:" + .topic else "" end)  \(.title)  \($base)/p/\(.id)/"' "$DIR/pages.json"
+    ;;
+  extend)
+    ID="$(id_of "${1:?$(usage)}")"; N="${2:-$DAYS}"
+    sync; need_id "$ID"
+    EXP="$(days_from_now "$N")"
+    edit --arg id "$ID" --arg exp "$EXP" '.pages |= map(if .id == $id then .expires_at = $exp else . end)'
+    publish "extend $ID to $EXP"
+    URL="$(base_url)/p/$ID/"
+    [ "${PAGES_NO_WAIT:-}" = 1 ] || wait_for "$URL" 200
+    echo "$URL  expires $EXP"
+    ;;
+  public)
+    ID="$(id_of "${1:?$(usage)}")"; ON="${2:?$(usage)}"
+    case "$ON" in on|off) ;; *) usage ;; esac
+    sync; need_id "$ID"
+    if [ "$ON" = on ]; then
+      edit --arg id "$ID" '.pages |= map(if .id == $id then .public = true | .expires_at = null else . end)'
+    else
+      edit --arg id "$ID" --arg exp "$(days_from_now "$DAYS")" '.pages |= map(if .id == $id then del(.public) | .expires_at = $exp else . end)'
+    fi
+    publish "public $ON $ID"
+    echo "$(base_url)/p/$ID/  public $ON · gallery: $(base_url)/gallery/"
+    ;;
+  remove)
+    ID="$(id_of "${1:?$(usage)}")"
+    sync; need_id "$ID"
+    git -C "$DIR" rm -rq --ignore-unmatch "p/$ID"; rm -rf "${DIR:?}/p/$ID"
+    edit --arg id "$ID" '.pages |= map(select(.id != $id))'
+    publish "remove $ID"
+    [ "${PAGES_NO_WAIT:-}" = 1 ] || wait_for "$(base_url)/p/$ID/" 404
+    echo "removed $ID"
+    ;;
+  *) usage ;;
+esac

@@ -1,0 +1,10 @@
+{
+  "name": "pages-host",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Private-link HTML pages on your own Vercel project: secret per-page URLs, a password-locked list, expiry and an opt-in public gallery",
+  "license": "MIT",
+  "engines": { "node": ">=20" },
+  "scripts": { "test": "node --test test/*.test.mjs" }
+}

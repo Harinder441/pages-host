@@ -1,0 +1,5 @@
+.vercel
+.env*
+pages.env
+node_modules/
+*.tmp
