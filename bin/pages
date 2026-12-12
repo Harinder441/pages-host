@@ -58,7 +58,7 @@ publish() {
     echo "vercel deploy failed:" >&2; tail -20 "$log" >&2; rm -rf "$log" "$stage"; exit 1
   fi
   local domain
-  domain="$(sed -n 's#.*Aliased: *\(https://[^ ]*\).*#\1#p' "$log" | tail -1)"
+  domain="$(sed -n -e 's#.*Aliased:\{0,1\} *\(https://[A-Za-z0-9.-]*\).*#\1#p' -e 's#.*"productionUrl": *"\(https://[A-Za-z0-9.-]*\)".*#\1#p' "$log" | tail -1)"
   rm -rf "$log" "$stage"
   if [ -n "$domain" ] && [ -z "${PAGES_URL:-}" ] && [ "$domain" != "$(jq -r '.domain // empty' "$DIR/pages.json")" ]; then
     edit --arg d "$domain" '.domain = $d'

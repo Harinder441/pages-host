@@ -133,6 +133,22 @@ test('vercel mode with no PAGES_URL and no alias in the deploy output prints no 
   assert.doesNotMatch(l.stdout, /vercel\.app/);
 });
 
+test('vercel mode reads the site address from the deploy output', () => {
+  for (const out of ['\\033[2K▲ Aliased         https://demo.example.com', '"productionUrl": "https://demo.example.com",']) {
+    const { dir, pages } = site();
+    const bin = mkdtempSync(join(tmpdir(), 'bin-'));
+    writeFileSync(join(bin, 'npx'), `#!/bin/sh\nprintf '%b\\n' '${out}'\n`, { mode: 0o755 });
+    const env = { ...ENV, PAGES_DEPLOY: 'vercel', PATH: `${bin}:${process.env.PATH}` };
+    delete env.PAGES_URL;
+    const src = mkdtempSync(join(tmpdir(), 'src-'));
+    const r = spawnSync('bash', [join(dir, 'bin/pages'), 'deploy', page(src, 'a.html', 'A'), 'Sample'], { env, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout.trim(), /^https:\/\/demo\.example\.com\/p\/sample-[A-Za-z0-9]{12}\/$/);
+    assert.equal(pages().length, 1);
+    assert.equal(JSON.parse(readFileSync(join(dir, 'pages.json'), 'utf8')).domain, 'https://demo.example.com');
+  }
+});
+
 test('a --topic deploy keeps an old topic page alive; options are checked', () => {
   const { dir, run, pages } = site();
   const src = mkdtempSync(join(tmpdir(), 'src-'));
