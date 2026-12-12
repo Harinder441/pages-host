@@ -70,7 +70,8 @@ publish() {
 
 base_url() {
   local d; d="${PAGES_URL:-$(jq -r '.domain // empty' "$DIR/pages.json")}"
-  printf '%s' "${d:-https://$PROJECT.vercel.app}" | sed 's#/*$##'
+  [ -n "$d" ] || { echo "the site address is unknown (the deploy output named none): set PAGES_URL to your project's domain from the Vercel dashboard" >&2; return 1; }
+  printf '%s' "$d" | sed 's#/*$##'
 }
 
 wait_for() {
@@ -105,7 +106,8 @@ case "$CMD" in
       rm -f "$DIR/.env.local"
     fi
     publish "setup"
-    echo "$(base_url)/"
+    URL="$(base_url)/"
+    echo "$URL"
     ;;
   deploy)
     SRC="${1:?$(usage)}"; shift
@@ -164,13 +166,14 @@ case "$CMD" in
           + (if $topic == "" then {} else {topic: $topic} end) + (if $pub == "1" then {public: true} else {} end)]'
     fi
     publish "$([ -n "$REPLACE" ] && echo replace || echo add) $ID"
-    URL="$(base_url)/p/$ID/"
+    URL="$(base_url)/p/$ID/" || { echo "deployed as p/$ID/" >&2; exit 1; }
     [ "${PAGES_NO_WAIT:-}" = 1 ] || wait_for "$URL" 200
     echo "$URL"
     ;;
   list)
     sync
-    jq -r --arg base "$(base_url)" '.pages | sort_by(.updated // .created) | reverse | .[] |
+    BASE="$(base_url 2>/dev/null)" || BASE=""
+    jq -r --arg base "$BASE" '.pages | sort_by(.updated // .created) | reverse | .[] |
       "\(.updated // .created)  \(if .expires_at then "expires " + (.expires_at | fromdateiso8601 | strflocaltime("%Y-%m-%d %H:%M")) else "no expiry" end)\(if .public then "  public" else "" end)\(if .topic then "  topic:" + .topic else "" end)  \(.title)  \($base)/p/\(.id)/"' "$DIR/pages.json"
     ;;
   extend)
@@ -181,7 +184,7 @@ case "$CMD" in
     EXP="$(days_from_now "$N")"
     edit --arg id "$ID" --arg exp "$EXP" '.pages |= map(if .id == $id then .expires_at = $exp else . end)'
     publish "extend $ID to $EXP"
-    URL="$(base_url)/p/$ID/"
+    URL="$(base_url)/p/$ID/" || { echo "extended p/$ID/ to $EXP" >&2; exit 1; }
     [ "${PAGES_NO_WAIT:-}" = 1 ] || wait_for "$URL" 200
     echo "$URL  expires $EXP"
     ;;
@@ -195,7 +198,8 @@ case "$CMD" in
       edit --arg id "$ID" --arg exp "$(days_from_now "$DAYS")" '.pages |= map(if .id == $id then del(.public) | .expires_at = $exp else . end)'
     fi
     publish "public $ON $ID"
-    echo "$(base_url)/p/$ID/  public $ON · gallery: $(base_url)/gallery/"
+    BASE="$(base_url)"
+    echo "$BASE/p/$ID/  public $ON · gallery: $BASE/gallery/"
     [ "$ON" = on ] || echo "note: the link itself keeps working until it expires ($DAYS days); use remove to end it now" >&2
     ;;
   remove)
@@ -204,7 +208,7 @@ case "$CMD" in
     git -C "$DIR" rm -rq --ignore-unmatch "p/$ID"; rm -rf "${DIR:?}/p/$ID"
     edit --arg id "$ID" '.pages |= map(select(.id != $id))'
     publish "remove $ID"
-    [ "${PAGES_NO_WAIT:-}" = 1 ] || wait_for "$(base_url)/p/$ID/" 404
+    if [ "${PAGES_NO_WAIT:-}" != 1 ] && BASE="$(base_url)"; then wait_for "$BASE/p/$ID/" 404; fi
     echo "removed $ID"
     ;;
   *) usage ;;

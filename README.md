@@ -20,7 +20,7 @@ You need Node 20+, `git`, `jq`, `curl`, `openssl` and `rsync`, plus a Vercel acc
 
 ```
 git clone https://github.com/<you>/pages && cd pages
-printf 'PAGES_DEPLOY=git\nPAGES_URL=https://<your-project>.vercel.app\n' > pages.env
+printf 'PAGES_DEPLOY=git\nPAGES_URL=https://<your-site-domain>\n' > pages.env
 bin/pages deploy examples/hello.html "Hello"
 ```
 
@@ -57,9 +57,9 @@ From the environment, or from `pages.env` in the repo root (git-ignored; copy `p
 
 | Name | Default | What for |
 |---|---|---|
-| `PAGES_PROJECT` | `pages` | Vercel project name; links are `https://<project>.vercel.app/…` |
+| `PAGES_PROJECT` | `pages` | Vercel project name, made on the first deploy if it does not exist. Its domain is not assumed from the name: see `PAGES_URL`. |
 | `PAGES_DEPLOY` | `vercel` | `vercel`: the CLI deploys. `git`: the CLI only pushes; for projects made with the Deploy button. |
-| `PAGES_URL` | | Your site's address, e.g. `https://pages-abc123.vercel.app` or your own domain. Required with `PAGES_DEPLOY=git`; otherwise detected after each deploy. |
+| `PAGES_URL` | | Your site's address, e.g. `https://pages-abc123.vercel.app` or your own domain. Required with `PAGES_DEPLOY=git`; otherwise read from the deploy output, and if none is found the CLI stops instead of guessing. |
 | `PAGES_DAYS` | `7` | Days until a new link expires. |
 | `VERCEL_TOKEN` | | Instead of `vercel login`, e.g. on a server. |
 | `PAGES_MASTER_PASSWORD` | | Lets `setup` run without a prompt. Never stored in the repo. |

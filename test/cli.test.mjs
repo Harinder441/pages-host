@@ -116,6 +116,23 @@ test('git mode refuses to run without PAGES_URL, so it never prints someone else
   assert.match(r.stderr, /needs PAGES_URL/);
 });
 
+test('vercel mode with no PAGES_URL and no alias in the deploy output prints no guessed URL', () => {
+  const { dir } = site();
+  const bin = mkdtempSync(join(tmpdir(), 'bin-'));
+  writeFileSync(join(bin, 'npx'), '#!/bin/sh\necho "Production: deployed"\n', { mode: 0o755 });
+  const env = { ...ENV, PAGES_DEPLOY: 'vercel', PAGES_PROJECT: 'pages', PATH: `${bin}:${process.env.PATH}` };
+  delete env.PAGES_URL;
+  const src = mkdtempSync(join(tmpdir(), 'src-'));
+  const r = spawnSync('bash', [join(dir, 'bin/pages'), 'deploy', page(src, 'a.html', 'A'), 'Sample'], { env, encoding: 'utf8' });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /site address is unknown/);
+  assert.doesNotMatch(r.stdout + r.stderr, /vercel\.app/);
+  const l = spawnSync('bash', [join(dir, 'bin/pages'), 'list'], { env, encoding: 'utf8' });
+  assert.equal(l.status, 0, l.stderr);
+  assert.match(l.stdout, / \/p\/sample-[A-Za-z0-9]{12}\/$/m);
+  assert.doesNotMatch(l.stdout, /vercel\.app/);
+});
+
 test('a --topic deploy keeps an old topic page alive; options are checked', () => {
   const { dir, run, pages } = site();
   const src = mkdtempSync(join(tmpdir(), 'src-'));
