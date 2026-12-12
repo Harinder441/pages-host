@@ -16,13 +16,15 @@ Built for HTML that agents write (reports, explainers, lessons) and that you wan
 
 You need Node 20+, `git`, `jq`, `curl`, `openssl` and `rsync`, plus a Vercel account (Hobby is enough).
 
-**Option A: Deploy button.** Click the button above. Keep the repository **private** (every page you publish is stored in it), and set `MASTER_PASSWORD`. Then clone your new repo and tell the CLI that Vercel deploys on every push:
+**Option A: Deploy button.** Click the button above. Keep the repository **private** (every page you publish is stored in it), and set `MASTER_PASSWORD`. Then clone your new repo and tell the CLI that Vercel deploys on every push, and where your site lives (the domain on your project's Vercel page):
 
 ```
 git clone https://github.com/<you>/pages && cd pages
-echo PAGES_DEPLOY=git > pages.env
+printf 'PAGES_DEPLOY=git\nPAGES_URL=https://<your-project>.vercel.app\n' > pages.env
 bin/pages deploy examples/hello.html "Hello"
 ```
+
+Don't run `bin/pages setup` in this mode: the button already did it.
 
 **Option B: CLI only.** Clone this repo and make it yours (pages are only pushed if you add a remote; make that remote private):
 
@@ -43,7 +45,7 @@ bin/pages deploy examples/hello.html "Hello"
 | `… --replace <id\|url>` | New content, same URL, same expiry. |
 | `… --topic <name>` | The first deploy for a topic makes its page; later ones replace it. |
 | `… --public` | Lists the page in `/gallery/`. Public pages don't expire. |
-| `bin/pages public <id\|url> on\|off` | Add a page to the gallery or take it out (off gives it a fresh 7-day expiry). |
+| `bin/pages public <id\|url> on\|off` | Add a page to the gallery or take it out. Off gives the link a fresh 7-day expiry; it keeps working until then. |
 | `bin/pages list` | Every page: date, expiry, public, topic, URL. |
 | `bin/pages extend <id\|url> [days]` | Same URL, expires `days` (default 7) from now. |
 | `bin/pages remove <id\|url>` | Deletes the page; its URL returns 404. |
@@ -57,7 +59,7 @@ From the environment, or from `pages.env` in the repo root (git-ignored; copy `p
 |---|---|---|
 | `PAGES_PROJECT` | `pages` | Vercel project name; links are `https://<project>.vercel.app/…` |
 | `PAGES_DEPLOY` | `vercel` | `vercel`: the CLI deploys. `git`: the CLI only pushes; for projects made with the Deploy button. |
-| `PAGES_URL` | | Your own domain, if you added one. Only used to print links. |
+| `PAGES_URL` | | Your site's address, e.g. `https://pages-abc123.vercel.app` or your own domain. Required with `PAGES_DEPLOY=git`; otherwise detected after each deploy. |
 | `PAGES_DAYS` | `7` | Days until a new link expires. |
 | `VERCEL_TOKEN` | | Instead of `vercel login`, e.g. on a server. |
 | `PAGES_MASTER_PASSWORD` | | Lets `setup` run without a prompt. Never stored in the repo. |
@@ -76,11 +78,12 @@ runs `vercel deploy --prod` from a copy without `.git`.
 | `/p/<id>/…` otherwise | the page |
 | `/gallery/` | the gallery, no password |
 | `/` | the list, after the master password (HTTP Basic, any username) |
+| a path with `.`/`..` segments or a backslash after decoding | 400 |
 | anything else (`/pages.json`, `/README.md`, …) | 404 |
 
 The path is URL-decoded before these checks. Every response carries `X-Robots-Tag: noindex` and `Referrer-Policy: no-referrer`.
 
-Every deployed page also gets a small inline script that answers `window.hos` calls locally (page storage in the visitor's own browser, nothing over the network), so pages written for the hos agent workspace keep working outside it. A page that carries pasted reviewer notes (`data-hos-note`) is refused.
+Every deployed page also gets a small inline script that defines `window.hos`, an optional page API some agent tools use (page storage, questions). Here it works locally in the visitor's browser and sends nothing over the network. A page that carries pasted reviewer notes (`data-hos-note`) is refused.
 
 ## Threat model, in plain words
 
@@ -93,7 +96,8 @@ Every deployed page also gets a small inline script that answers `window.hos` ca
 - **Old deployments.** Each Vercel deploy also has its own URL that serves that deploy's files. Keep Vercel's Deployment Protection on (Standard, the default) so those URLs need your Vercel login.
 - **The list is one password.** Basic Auth over HTTPS, no lockout. Use a long random password.
 - **Vercel sees everything.** Pages are plain files on Vercel. Don't publish secrets, keys, or data about other people you wouldn't hand to your host.
-- **The gallery is public.** Anything marked public can be read by anyone, forever, until you turn it off.
+- **The gallery is public.** Anything marked public can be read by anyone. `public off` takes it out of the gallery, but its link keeps working for 7 more days and may have been copied; use `remove` to end it now.
+- **Pages share one site.** Every page runs on the same origin as the list. While you are signed in to `/`, a script in any page could read the list and every secret link. Only publish HTML whose scripts you trust.
 
 ## Tests
 

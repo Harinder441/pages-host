@@ -24,7 +24,7 @@ async function middlewareFor(pages, env = {}) {
   Object.assign(process.env, env);
   return (await import(pathToFileURL(file).href)).default;
 }
-const get = (mw, path, headers = {}) => mw(new Request(`https://pages.example.com${path}`, { headers }));
+const get = async (mw, path, headers = {}) => mw(new Request(`https://pages.example.com${path}`, { headers }));
 const basic = (pw) => ({ authorization: `Basic ${btoa(`any:${pw}`)}` });
 
 test('the gallery lists only pages marked public (true) that have not expired, newest first', () => {
@@ -73,17 +73,36 @@ test('middleware: the list needs the master password; the gallery does not; ever
     assert.equal(r?.status, 404, p);
   }
   assert.equal((await get(mw, '/%E0%A4%A')).status, 400);
+  assert.equal((await get(mw, '/', { authorization: `basic ${btoa('any:correct horse')}` })), undefined, 'scheme is case-insensitive');
+  assert.equal((await get(mw, '/', { authorization: 'Bearer correct horse' })).status, 401);
   delete process.env.MASTER_PASSWORD;
   const locked = await middlewareFor(PAGES);
   assert.equal((await get(locked, '/', basic(''))).status, 401, 'no MASTER_PASSWORD set = the list stays locked');
+});
+
+test('middleware: encoded slashes or dot segments cannot reach an expired page', async () => {
+  const mw = await middlewareFor(PAGES);
+  for (const p of ['/p/x%2f..%2fgone-dddd/index.html', '/p/x%2F..%2Fgone-dddd/', '/p/gone-dddd%5c', '/p/.%2fgone-dddd/']) {
+    assert.equal((await get(mw, p))?.status, 400, p);
+  }
+});
+
+test('middleware: a non-ASCII master password works', async () => {
+  const pw = 'pässwörd ✓';
+  const mw = await middlewareFor(PAGES, { MASTER_PASSWORD: pw });
+  const bytes = new TextEncoder().encode(`me:${pw}`);
+  const header = { authorization: `Basic ${btoa(String.fromCharCode(...bytes))}` };
+  assert.equal(await get(mw, '/', header), undefined);
+  delete process.env.MASTER_PASSWORD;
 });
 
 test('the list shows every page with its expiry and badges, newest first', () => {
   const html = renderIndex([...PAGES, { id: 't-1', title: 'Weekly status', topic: 'status', created: '2026-12-12 09:00', expires_at: '2026-12-13T09:00:00Z' }], NOW);
   assert.ok(html.indexOf('Weekly status') < html.indexOf('Secret report'));
   assert.match(html, /topic · status/);
-  assert.match(html, /expired · 410/);
-  assert.match(html, /expires in 6 days/);
+  assert.match(html, /class="r gone" data-exp="2026-12-08T10:00:00Z"[^>]*>expires 2026-12-08 10:00 UTC/);
+  assert.match(html, /class="r ok" data-exp="2026-12-18T10:00:00Z"/);
   assert.match(html, /no expiry/);
+  assert.match(html, /<script>const L=/, 'relative labels are computed when the list is opened');
   assert.equal((html.match(/class="b pub"/g) || []).length, 3);
 });

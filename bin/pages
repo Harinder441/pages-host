@@ -21,7 +21,8 @@ PROJECT="${PAGES_PROJECT:-pages}"
 DAYS="${PAGES_DAYS:-7}"
 MODE="${PAGES_DEPLOY:-vercel}"
 case "$MODE" in vercel|git) ;; *) echo "PAGES_DEPLOY must be vercel or git, not $MODE" >&2; exit 1 ;; esac
-for tool in node jq git curl openssl $([ "$MODE" = vercel ] && echo rsync); do command -v "$tool" >/dev/null || { echo "needs $tool" >&2; exit 1; }; done
+for tool in node jq git curl openssl $([ "$MODE" = vercel ] && echo rsync npx); do command -v "$tool" >/dev/null || { echo "needs $tool" >&2; exit 1; }; done
+[ "$MODE" = vercel ] || [ -n "${PAGES_URL:-}" ] || { echo "PAGES_DEPLOY=git needs PAGES_URL: your project's domain from the Vercel dashboard, e.g. https://pages-abc123.vercel.app" >&2; exit 1; }
 
 VC=(npx --yes vercel@64)
 [ -n "${VERCEL_TOKEN:-}" ] && VC+=(--token "$VERCEL_TOKEN")
@@ -29,13 +30,14 @@ VC=(npx --yes vercel@64)
 has_remote() { git -C "$DIR" remote get-url origin >/dev/null 2>&1; }
 
 sync() {
-  has_remote && git -C "$DIR" pull -q --rebase origin main
+  has_remote && git -C "$DIR" ls-remote --exit-code --heads origin main >/dev/null 2>&1 && git -C "$DIR" pull -q --rebase origin main
   [ -f "$DIR/pages.json" ] || echo '{"pages":[]}' >"$DIR/pages.json"
 }
 
 link() {
   [ "$MODE" = vercel ] || return 0
-  [ -d "$DIR/.vercel" ] || (cd "$DIR" && "${VC[@]}" link --yes --project "$PROJECT" >/dev/null 2>&1)
+  [ -d "$DIR/.vercel" ] || (cd "$DIR" && "${VC[@]}" link --yes --project "$PROJECT" >/dev/null 2>&1) ||
+    { echo "vercel link failed: run \`npx vercel login\` or set VERCEL_TOKEN, then try again" >&2; exit 1; }
 }
 
 days_from_now() { jq -nr --argjson d "$1" '(now + $d * 86400) | floor | todate'; }
@@ -79,7 +81,7 @@ wait_for() {
   echo "warning: $1 is not returning $2 yet" >&2
 }
 
-id_of() { local x="${1#*/p/}"; printf '%s' "${x%%/*}"; }
+id_of() { local x="${1#*/p/}"; x="${x#p/}"; printf '%s' "${x%%/*}"; }
 has_id() { jq -e --arg id "$1" '.pages | any(.id == $id)' "$DIR/pages.json" >/dev/null; }
 need_id() { has_id "$1" || { echo "no page with id $1 (run: bin/pages list)" >&2; exit 1; }; }
 
@@ -97,7 +99,8 @@ case "$CMD" in
         fi
       fi
       (cd "$DIR" && "${VC[@]}" env rm MASTER_PASSWORD production --yes >/dev/null 2>&1 || true)
-      (cd "$DIR" && printf '%s' "$PW" | "${VC[@]}" env add MASTER_PASSWORD production >/dev/null 2>&1)
+      (cd "$DIR" && printf '%s' "$PW" | "${VC[@]}" env add MASTER_PASSWORD production >/dev/null 2>&1) ||
+        { echo "could not set MASTER_PASSWORD on the Vercel project $PROJECT" >&2; exit 1; }
       (cd "$DIR" && "${VC[@]}" git disconnect --yes >/dev/null 2>&1) || true
       rm -f "$DIR/.env.local"
     fi
@@ -112,9 +115,11 @@ case "$CMD" in
         --replace) REPLACE="$(id_of "${2:?--replace needs an id}")"; shift 2 ;;
         --topic) TOPIC="${2:?--topic needs a name}"; shift 2 ;;
         --public) PUBLIC=1; shift ;;
+        -*) echo "unknown option: $1" >&2; usage ;;
         *) TITLE="$1"; shift ;;
       esac
     done
+    [ -z "$TOPIC" ] || [ -z "$REPLACE" ] || { echo "use --topic or --replace, not both" >&2; exit 1; }
     [ -e "$SRC" ] || { echo "not found: $SRC" >&2; exit 1; }
     SRC_ABS="$(cd "$(dirname "$SRC")" && pwd)/$(basename "$SRC")"
     node "$DIR/lib/shim.mjs" check "$SRC_ABS"
@@ -137,15 +142,20 @@ case "$CMD" in
     rm -rf "${DIR:?}/p/$ID"; mkdir -p "$DIR/p/$ID"
     if [ -d "$SRC_ABS" ]; then
       cp -R "$SRC_ABS"/. "$DIR/p/$ID"/
+      rm -rf "$DIR/p/$ID/.git" "$DIR/p/$ID/node_modules" "$DIR/p/$ID/.DS_Store"
       [ -f "$DIR/p/$ID/index.html" ] || echo "warning: $SRC has no index.html; the page URL will 404" >&2
     else
       cp "$SRC_ABS" "$DIR/p/$ID/index.html"
     fi
     node "$DIR/lib/shim.mjs" inject "$DIR/p/$ID"
     if [ -n "$REPLACE" ]; then
-      edit --arg id "$ID" --arg t "$TITLE" --arg s "$(basename "$SRC")" --arg now "$NOW" --arg pub "$PUBLIC" \
+      FRESH="$([ -n "$TOPIC" ] && days_from_now "$DAYS" || true)"
+      jq -e --arg id "$ID" '.pages[] | select(.id == $id) | .expires_at // empty | fromdateiso8601 < now' "$DIR/pages.json" >/dev/null 2>&1 &&
+        [ -z "$FRESH$PUBLIC" ] && echo "warning: $ID has expired; run: bin/pages extend $ID" >&2
+      edit --arg id "$ID" --arg t "$TITLE" --arg s "$(basename "$SRC")" --arg now "$NOW" --arg pub "$PUBLIC" --arg fresh "$FRESH" \
         '.pages |= map(if .id == $id then .title = (if $t == "" then .title else $t end) | .source = $s | .updated = $now
-          | (if $pub == "1" then .public = true | .expires_at = null else . end) else . end)'
+          | (if $pub == "1" then .public = true | .expires_at = null
+             elif $fresh != "" and .expires_at != null and .expires_at < $fresh then .expires_at = $fresh else . end) else . end)'
     else
       EXP="$(days_from_now "$DAYS")"
       edit --arg id "$ID" --arg t "$TITLE" --arg s "$(basename "$SRC")" --arg now "$NOW" --arg exp "$EXP" \
@@ -166,6 +176,8 @@ case "$CMD" in
   extend)
     ID="$(id_of "${1:?$(usage)}")"; N="${2:-$DAYS}"
     sync; need_id "$ID"
+    jq -e --arg id "$ID" '.pages[] | select(.id == $id) | .public == true' "$DIR/pages.json" >/dev/null &&
+      { echo "$ID is public and never expires; run \`bin/pages public $ID off\` first" >&2; exit 1; }
     EXP="$(days_from_now "$N")"
     edit --arg id "$ID" --arg exp "$EXP" '.pages |= map(if .id == $id then .expires_at = $exp else . end)'
     publish "extend $ID to $EXP"
@@ -184,6 +196,7 @@ case "$CMD" in
     fi
     publish "public $ON $ID"
     echo "$(base_url)/p/$ID/  public $ON · gallery: $(base_url)/gallery/"
+    [ "$ON" = on ] || echo "note: the link itself keeps working until it expires ($DAYS days); use remove to end it now" >&2
     ;;
   remove)
     ID="$(id_of "${1:?$(usage)}")"

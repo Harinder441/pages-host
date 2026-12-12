@@ -5,7 +5,9 @@ pages.json
 bin
 lib
 test
+examples
 README.md
 LICENSE
 package.json
 node_modules
+.gitignore

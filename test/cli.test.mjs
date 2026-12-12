@@ -106,3 +106,56 @@ test('deploy refuses a page that carries pasted notes, and unknown ids fail', ()
   assert.match(x.stderr, /no page with id nope-123/);
   assert.equal(run('list'), '');
 });
+
+test('git mode refuses to run without PAGES_URL, so it never prints someone else\'s domain', () => {
+  const { dir } = site();
+  const env = { ...ENV };
+  delete env.PAGES_URL;
+  const r = spawnSync('bash', [join(dir, 'bin/pages'), 'list'], { env, encoding: 'utf8' });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /needs PAGES_URL/);
+});
+
+test('a --topic deploy keeps an old topic page alive; options are checked', () => {
+  const { dir, run, pages } = site();
+  const src = mkdtempSync(join(tmpdir(), 'src-'));
+  const url = run('deploy', page(src, 's.html', 'week 1'), '--topic', 'status');
+  const id = url.split('/p/')[1].replace('/', '');
+  const json = JSON.parse(readFileSync(join(dir, 'pages.json'), 'utf8'));
+  json.pages[0].expires_at = '2020-01-01T00:00:00Z';
+  writeFileSync(join(dir, 'pages.json'), JSON.stringify(json));
+  assert.equal(run('deploy', page(src, 's.html', 'week 2'), '--topic', 'status'), url);
+  assert.ok(Date.parse(pages()[0].expires_at) > Date.now() + 6 * 86400000, 'a topic update gives the link a fresh expiry');
+  const bad = (...args) => spawnSync('bash', [join(dir, 'bin/pages'), ...args], { env: ENV, encoding: 'utf8' });
+  let r = bad('deploy', join(src, 's.html'), '--publc');
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /unknown option: --publc/);
+  r = bad('deploy', join(src, 's.html'), '--topic', 'status', '--replace', id);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /not both/);
+  run('public', `p/${id}/`, 'on');
+  r = bad('extend', id);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /never expires/);
+  assert.equal(pages().length, 1);
+});
+
+test('a folder deploy leaves out .git and node_modules; the first push to an empty remote works', () => {
+  const { dir, run } = site();
+  const remote = mkdtempSync(join(tmpdir(), 'remote-'));
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', remote]);
+  execFileSync('git', ['remote', 'add', 'origin', remote], { cwd: dir });
+  const src = mkdtempSync(join(tmpdir(), 'src-'));
+  for (const d of ['.git', 'node_modules', 'img']) mkdirSync(join(src, d));
+  writeFileSync(join(src, 'index.html'), '<p>folder page</p>');
+  writeFileSync(join(src, '.git', 'HEAD'), 'x');
+  writeFileSync(join(src, 'node_modules', 'big.js'), 'x');
+  writeFileSync(join(src, 'img', 'a.svg'), '<svg/>');
+  const url = run('deploy', src, 'Folder page');
+  const id = url.split('/p/')[1].replace('/', '');
+  assert.ok(existsSync(join(dir, 'p', id, 'img', 'a.svg')));
+  assert.equal(existsSync(join(dir, 'p', id, '.git')), false);
+  assert.equal(existsSync(join(dir, 'p', id, 'node_modules')), false);
+  const pushed = execFileSync('git', ['--git-dir', remote, 'log', '--format=%s', 'main'], { encoding: 'utf8' });
+  assert.match(pushed, /pages: add/);
+});
